@@ -4,7 +4,9 @@ using Newtonsoft.Json.Linq;
 using Requestrr.WebApi.Extensions;
 using Requestrr.WebApi.RequestrrBot.Books;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -23,6 +25,13 @@ namespace Requestrr.WebApi.RequestrrBot.DownloadClients.Readarr
         private readonly ILogger<ReadarrClient> _logger;
         private readonly ReadarrSettingsProvider _settingsProvider;
         private readonly BookFormat _format;
+
+        /// <summary>
+        /// Search results by foreign book id. Every metadata search goes out to the internet through Bookshelf/Listenarr and can take many seconds,
+        /// so picking a result and confirming the request reuse what the search returned instead of searching again.
+        /// </summary>
+        private readonly ConcurrentDictionary<string, CachedSearchResult> _searchCache = new ConcurrentDictionary<string, CachedSearchResult>();
+        private static readonly TimeSpan SearchCacheDuration = TimeSpan.FromMinutes(30);
 
         private ReadarrSettings _settings => _settingsProvider.Provide(_format);
         private string BaseURL => GetBaseURL(_settings);
@@ -142,8 +151,9 @@ namespace Requestrr.WebApi.RequestrrBot.DownloadClients.Readarr
         {
             try
             {
-                List<JSONBook> books = await LookupBooksAsync(title.Trim());
+                List<JObject> books = await SearchMetadataAsync(title.Trim());
                 return books
+                    .Select(x => x.ToObject<JSONBook>())
                     .Where(x => x != null && !string.IsNullOrWhiteSpace(x.ForeignBookId))
                     .GroupBy(x => x.ForeignBookId)
                     .Select(x => ConvertToBook(x.First()))
@@ -167,8 +177,7 @@ namespace Requestrr.WebApi.RequestrrBot.DownloadClients.Readarr
 
                 if (book == null)
                 {
-                    List<JSONBook> books = await LookupBooksAsync(GetLookupTerm(bookId));
-                    book = books.FirstOrDefault(x => x.ForeignBookId == bookId) ?? books.First();
+                    book = (await GetSearchResultAsync(bookId)).ToObject<JSONBook>();
                 }
 
                 return ConvertToBook(book);
@@ -257,14 +266,7 @@ namespace Requestrr.WebApi.RequestrrBot.DownloadClients.Readarr
             ReadarrCategory category = GetCategory(request, book);
             ReadarrSettings settings = _settings;
 
-            HttpResponseMessage response = await HttpGetAsync($"{BaseURL}/search?term={Uri.EscapeDataString(GetLookupTerm(book.BookId))}");
-            await response.ThrowIfNotSuccessfulAsync($"{ClientName}BookSearch failed", x => x.message);
-
-            List<JObject> searchResults = JArray.Parse(await response.Content.ReadAsStringAsync())
-                .Select(x => x["book"] as JObject)
-                .Where(x => x != null)
-                .ToList();
-            JObject newBook = searchResults.FirstOrDefault(x => x.Value<string>("foreignBookId") == book.BookId) ?? searchResults.First();
+            JObject newBook = await GetSearchResultAsync(book.BookId);
 
             JObject author = (JObject)newBook["author"];
             if (author != null && (author.Value<int?>("id") ?? 0) == 0)
@@ -288,7 +290,7 @@ namespace Requestrr.WebApi.RequestrrBot.DownloadClients.Readarr
                 searchForNewBook = settings.SearchNewRequests
             });
 
-            response = await HttpPostAsync($"{BaseURL}/book", newBook.ToString(Formatting.None));
+            HttpResponseMessage response = await TimedAsync($"add book {book.BookId}", () => HttpPostAsync($"{BaseURL}/book", newBook.ToString(Formatting.None)));
             await response.ThrowIfNotSuccessfulAsync($"{ClientName}BookCreation failed", x => x.message);
         }
 
@@ -333,12 +335,76 @@ namespace Requestrr.WebApi.RequestrrBot.DownloadClients.Readarr
 
 
 
-        private async Task<List<JSONBook>> LookupBooksAsync(string term)
+        /// <summary>
+        /// Searches book metadata through /search, which is what the Bookshelf UI uses and, unlike /book/lookup,
+        /// returns the editions and author that adding a book needs. Each result is cached so it can be added later without searching again.
+        /// </summary>
+        private async Task<List<JObject>> SearchMetadataAsync(string term)
         {
-            HttpResponseMessage response = await HttpGetAsync($"{BaseURL}/book/lookup?term={Uri.EscapeDataString(term)}");
-            await response.ThrowIfNotSuccessfulAsync($"{ClientName}BookLookup failed", x => x.message);
+            HttpResponseMessage response = await TimedAsync($"search \"{term}\"", () => HttpGetAsync($"{BaseURL}/search?term={Uri.EscapeDataString(term)}"));
+            await response.ThrowIfNotSuccessfulAsync($"{ClientName}BookSearch failed", x => x.message);
 
-            return JsonConvert.DeserializeObject<List<JSONBook>>(await response.Content.ReadAsStringAsync()) ?? new List<JSONBook>();
+            List<JObject> books = JArray.Parse(await response.Content.ReadAsStringAsync())
+                .Select(x => x["book"] as JObject)
+                .Where(x => x != null)
+                .ToList();
+
+            DateTime expiry = DateTime.UtcNow.Add(SearchCacheDuration);
+            foreach (JObject book in books)
+            {
+                string foreignBookId = book.Value<string>("foreignBookId");
+                if (!string.IsNullOrWhiteSpace(foreignBookId))
+                    _searchCache[foreignBookId] = new CachedSearchResult(book, expiry);
+            }
+
+            foreach (var expired in _searchCache.Where(x => x.Value.Expiry < DateTime.UtcNow).ToList())
+                _searchCache.TryRemove(expired.Key, out _);
+
+            return books;
+        }
+
+
+        /// <summary>
+        /// Returns the search result for a book, from the cache when a recent search found it, otherwise by searching for its id
+        /// </summary>
+        private async Task<JObject> GetSearchResultAsync(string bookId)
+        {
+            if (_searchCache.TryGetValue(bookId, out CachedSearchResult cached) && cached.Expiry > DateTime.UtcNow)
+                return (JObject)cached.Book.DeepClone();
+
+            List<JObject> books = await SearchMetadataAsync(GetLookupTerm(bookId));
+            JObject book = books.FirstOrDefault(x => x.Value<string>("foreignBookId") == bookId) ?? books.First();
+            return (JObject)book.DeepClone();
+        }
+
+
+        /// <summary>
+        /// Logs how long each call to Bookshelf/Listenarr takes, so a slow request shows which step is slow
+        /// </summary>
+        private async Task<T> TimedAsync<T>(string description, Func<Task<T>> action)
+        {
+            Stopwatch stopwatch = Stopwatch.StartNew();
+            try
+            {
+                return await action();
+            }
+            finally
+            {
+                _logger.LogInformation($"{ClientName} {description} took {stopwatch.Elapsed.TotalSeconds:0.0}s");
+            }
+        }
+
+
+        private class CachedSearchResult
+        {
+            public JObject Book { get; }
+            public DateTime Expiry { get; }
+
+            public CachedSearchResult(JObject book, DateTime expiry)
+            {
+                Book = book;
+                Expiry = expiry;
+            }
         }
 
 
@@ -350,7 +416,7 @@ namespace Requestrr.WebApi.RequestrrBot.DownloadClients.Readarr
         {
             try
             {
-                HttpResponseMessage response = await HttpGetAsync($"{BaseURL}/book?titleSlug={Uri.EscapeDataString(bookId)}");
+                HttpResponseMessage response = await TimedAsync($"library check {bookId}", () => HttpGetAsync($"{BaseURL}/book?titleSlug={Uri.EscapeDataString(bookId)}"));
                 await response.ThrowIfNotSuccessfulAsync("Could not search book by Id", x => x.message);
 
                 List<JSONBook> books = JsonConvert.DeserializeObject<List<JSONBook>>(await response.Content.ReadAsStringAsync());
