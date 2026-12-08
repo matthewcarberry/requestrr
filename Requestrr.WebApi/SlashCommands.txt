@@ -164,6 +164,7 @@ namespace Requestrr.WebApi.RequestrrBot
                 catch (System.Exception ex)
                 {
                     _logger.LogError(ex, $"Error while searching books with title {bookTitle} : " + ex.Message);
+                    try { await ctx.EditResponseAsync(new DiscordWebhookBuilder().WithContent(Language.Current.Error)); } catch { }
                 }
             }
             [BOOK_COMMAND_END]
@@ -185,6 +186,7 @@ namespace Requestrr.WebApi.RequestrrBot
                 catch (System.Exception ex)
                 {
                     _logger.LogError(ex, $"Error while searching audiobooks with title {bookTitle} : " + ex.Message);
+                    try { await ctx.EditResponseAsync(new DiscordWebhookBuilder().WithContent(Language.Current.Error)); } catch { }
                 }
             }
             [AUDIOBOOK_COMMAND_END]
